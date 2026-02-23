@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Путь к звезде</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/phaser3-rex-plugins@1.1.89/dist/rexvirtualjoystickplugin.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #111;
+            overflow: hidden; /* Блокируем скролл */
+            touch-action: none; /* Запрещаем браузерные жесты на iOS */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            color: white;
+            font-family: 'Courier New', Courier, monospace;
+        }
+        #game-container {
+            width: 100%;
+            height: 100%;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+
+    <script>
+        // --- КОНФИГУРАЦИЯ ИГРЫ ---
+        const config = {
+            type: Phaser.AUTO,
+            scale: {
+                mode: Phaser.Scale.FIT,
+                parent: 'game-container',
+                autoCenter: Phaser.Scale.CENTER_BOTH,
+                width: 800, // Внутреннее разрешение
+                height: 600
+            },
+            physics: {
+                default: 'arcade',
+                arcade: { debug: false }
+            },
+            pixelArt: true, // Включаем 16-bit стиль
+            scene: []
+        };
+
+        // Глобальные данные сохранения
+        const SAVE_KEY = 'kuka_star_game_save';
+        function saveProgress(level, shards) {
+            localStorage.setItem(SAVE_KEY, JSON.stringify({ level, shards }));
+        }
+        function loadProgress() {
+            const data = localStorage.getItem(SAVE_KEY);
+            return data ? JSON.parse(data) : { level: 'Level1', shards: 0 };
+        }
+
+        // --- БАЗОВЫЙ КЛАСС УРОВНЯ (обработка джойстика, UI, логики) ---
+        class BaseLevel extends Phaser.Scene {
+            constructor(key, levelData) {
+                super({ key: key });
+                this.levelData = levelData;
+            }
+
+            create() {
+                this.shards = this.registry.get('shards') || 0;
+                
+                // Отрисовка фона (заглушка-цвет)
+                this.add.rectangle(400, 300, 800, 600, this.levelData.bgColor);
+                this.add.text(20, 20, this.levelData.name, { fontSize: '24px', fill: '#fff' });
+                this.add.text(600, 20, `Осколки: ${this.shards}/5`, { fontSize: '24px', fill: '#ffcc00' });
+
+                // Дополнительный декор
+                if(this.levelData.decor) {
+                    this.add.text(400, 100, this.levelData.decor, { fontSize: '20px', fill: '#aaa', fontStyle: 'italic' }).setOrigin(0.5);
+                }
+
+                // Интерактивный объект (пазл)
+                this.interactZone = this.add.rectangle(400, 300, 60, 60, 0x00ff00).setAlpha(0.5);
+                this.physics.add.existing(this.interactZone, true);
+                this.add.text(400, 250, 'Объект', { fontSize: '16px', fill: '#fff' }).setOrigin(0.5);
+
+                // Создаем Куку (блондинка, черная одежда)
+                this.player = this.add.sprite(100, 300, 'kuka');
+                this.physics.add.existing(this.player);
+                this.player.body.setCollideWorldBounds(true);
+
+                // Если это финал, добавляем Ники (русые волосы, черная одежда)
+                if(this.levelData.hasNiki) {
+                    this.add.sprite(600, 300, 'niki');
+                }
+
+                // Виртуальный джойстик (плагин)
+                this.joyStick = this.plugins.get('rexvirtualjoystickplugin').add(this, {
+                    x: 120, y: 480,
+                    radius: 80,
+                    base: this.add.circle(0, 0, 80, 0x888888).setAlpha(0.5),
+                    thumb: this.add.circle(0, 0, 40, 0xcccccc).setAlpha(0.8),
+                    dir: '8dir', forceMin: 16
+                });
+
+                // Кнопка взаимодействия
+                this.interactBtn = this.add.rectangle(680, 480, 100, 100, 0xaaaaaa).setAlpha(0.7).setInteractive();
+                this.add.text(680, 480, 'TAP', { fontSize: '24px', fill: '#000', fontStyle: 'bold' }).setOrigin(0.5);
+                
+                this.interactHint = this.add.text(400, 500, 'Подойди к объекту и нажми TAP', { fontSize: '20px', fill: '#fff' }).setOrigin(0.5).setAlpha(0);
+
+                // Логика взаимодействия
+                this.canInteract = false;
+                this.interactBtn.on('pointerdown', () => {
+                    if (this.canInteract && !this.dialogActive) {
+                        this.startPuzzle();
+                    }
+                });
+
+                // Пауза / Сброс
+                const pauseBtn = this.add.text(700, 60, '[ СБРОС ]', { fontSize: '18px', fill: '#fff', backgroundColor: '#555', padding: 5 }).setInteractive();
+                pauseBtn.on('pointerdown', () => {
+                    saveProgress('Level1', 0);
+                    this.registry.set('shards', 0);
+                    this.scene.start('Level1');
+                });
+
+                this.dialogActive = false;
+            }
+
+            update() {
+                if (this.dialogActive) {
+                    this.player.body.setVelocity(0, 0);
+                    return;
+                }
+
+                // Движение с джойстика
+                let cursorKeys = this.joyStick.createCursorKeys();
+                let speed = 200;
+                let vx = 0; let vy = 0;
+
+                if (cursorKeys.left.isDown) vx = -speed;
+                if (cursorKeys.right.isDown) vx = speed;
+                if (cursorKeys.up.isDown) vy = -speed;
+                if (cursorKeys.down.isDown) vy = speed;
+
+                this.player.body.setVelocity(vx, vy);
+
+                // Проверка близости к объекту
+                if (Phaser.Math.Distance.Between(this.player.x, this.player.y, this.interactZone.x, this.interactZone.y) < 80) {
+                    this.canInteract = true;
+                    this.interactHint.setAlpha(1);
+                } else {
+                    this.canInteract = false;
+                    this.interactHint.setAlpha(0);
+                }
+            }
+
+            showDialog(speaker, text, options) {
+                this.dialogActive = true;
+                
+                // Темный фон диалога
+                const bg = this.add.rectangle(400, 300, 800, 600, 0x000000).setAlpha(0.8);
+                const box = this.add.rectangle(400, 450, 700, 200, 0x222222).setStrokeStyle(4, 0xffffff);
+                
+                const nameTxt = this.add.text(70, 360, speaker, { fontSize: '24px', fill: '#ffcc00', fontStyle: 'bold' });
+                const contentTxt = this.add.text(70, 400, text, { fontSize: '20px', fill: '#ffffff', wordWrap: { width: 660 } });
+
+                let uiElements = [bg, box, nameTxt, contentTxt];
+
+                let startY = 480;
+                options.forEach((opt, index) => {
+                    let btnBg = this.add.rectangle(400, startY + (index * 50), 600, 40, 0x555555).setInteractive();
+                    let btnTxt = this.add.text(400, startY + (index * 50), opt.label, { fontSize: '20px', fill: '#fff' }).setOrigin(0.5);
+                    
+                    btnBg.on('pointerdown', () => {
+                        uiElements.forEach(e => e.destroy()); // очищаем текущий диалог
+                        opt.action(); // выполняем действие
+                    });
+                    uiElements.push(btnBg, btnTxt);
+                });
+            }
+
+            completeLevel(nextLevelKey) {
+                let currentShards = this.registry.get('shards') || 0;
+                currentShards++;
+                this.registry.set('shards', currentShards);
+                saveProgress(nextLevelKey, currentShards);
+                
+                // Анимация получения осколка
+                const shard = this.add.sprite(400, 200, 'shard').setScale(2);
+                this.tweens.add({
+                    targets: shard,
+                    y: 100, alpha: 0, duration: 1500,
+                    onComplete: () => {
+                        if(nextLevelKey === 'End') return;
+                        this.scene.start(nextLevelKey);
+                    }
+                });
+            }
+        }
+
+        // --- УРОВНИ ---
+
+        // Генератор текстур (Boot Scene) - рисуем пиксель-арт кодом!
+        class BootScene extends Phaser.Scene {
+            constructor() { super('Boot'); }
+            create() {
+                // Кука (Блондинка, черная одежда)
+                let kukaGraphics = this.make.graphics({x: 0, y: 0, add: false});
+                kukaGraphics.fillStyle(0xffe066); // волосы
+                kukaGraphics.fillRect(0, 0, 32, 16);
+                kukaGraphics.fillStyle(0xffccaa); // лицо
+                kukaGraphics.fillRect(4, 16, 24, 16);
+                kukaGraphics.fillStyle(0x222222); // черное платье
+                kukaGraphics.fillRect(4, 32, 24, 32);
+                kukaGraphics.generateTexture('kuka', 32, 64);
+
+                // Ники (Русые волосы, черная одежда)
+                let nikiGraphics = this.make.graphics({x: 0, y: 0, add: false});
+                nikiGraphics.fillStyle(0x8b5a2b); // русые волосы
+                nikiGraphics.fillRect(0, 0, 32, 16);
+                nikiGraphics.fillStyle(0xffccaa); // лицо
+                nikiGraphics.fillRect(4, 16, 24, 16);
+                nikiGraphics.fillStyle(0x222222); // черная одежда
+                nikiGraphics.fillRect(4, 32, 24, 32);
+                nikiGraphics.generateTexture('niki', 32, 64);
+
+                // Осколок звезды
+                let shardGraphics = this.make.graphics({x: 0, y: 0, add: false});
+                shardGraphics.fillStyle(0xffd700);
+                shardGraphics.fillCircle(16, 16, 16);
+                shardGraphics.generateTexture('shard', 32, 32);
+
+                const save = loadProgress();
+                this.registry.set('shards', save.shards);
+                this.scene.start(save.level);
+            }
+        }
+
+        class Level1 extends BaseLevel {
+            constructor() { super('Level1', { name: '1. Наша Квартира', bgColor: 0x4a4a4a, decor: 'Уютный парижский вечер...' }); }
+            startPuzzle() {
+                this.showDialog('Записка', 'Доброе утро, Пимпочка! Найди 5 осколков звезды. Твой Котик.\n(На столе лежат предметы. Что взять?)', [
+                    { label: 'Взять ключи и телефон', action: () => {
+                        this.showDialog('Кука', 'Отлично, можно идти.', [
+                            { label: 'Получить осколок 1', action: () => this.completeLevel('Level2') }
+                        ]);
+                    }},
+                    { label: 'Взять сельдерей', action: () => {
+                        this.showDialog('Кука', 'Фу, какащке! Только не сельдерей! Я лучше съем\nразваренную пшеничную кашу!', [
+                            { label: 'Положить обратно', action: () => { this.dialogActive = false; } }
+                        ]);
+                    }}
+                ]);
+            }
+        }
+
+        class Level2 extends BaseLevel {
+            constructor() { super('Level2', { name: '2. Châtelet–Les Halles', bgColor: 0x2e3a47, decor: 'Вывеска "Carmen" вдалеке...' }); }
+            startPuzzle() {
+                this.showDialog('Витрина', 'Код-сладость для моей Пимпочки. Выбери правильное меню.', [
+                    { label: 'Торт -> Пончик -> Мороженое', action: () => {
+                        this.showDialog('Кука', 'Котик обожает сладости. Это точно верный путь!', [
+                            { label: 'Получить осколок 2', action: () => this.completeLevel('Level3') }
+                        ]);
+                    }},
+                    { label: 'Много кинзы и брокколи', action: () => {
+                        this.showDialog('Кука', 'Кинзу люблю я, а вот Котику нужно сладенькое.', [
+                            { label: 'Попробовать снова', action: () => { this.dialogActive = false; } }
+                        ]);
+                    }}
+                ]);
+            }
+        }
+
+        class Level3 extends BaseLevel {
+            constructor() { super('Level3', { name: '3. Pont de l’Alma', bgColor: 0x1c2b3b, decor: 'Звезды отражаются в Сене...' }); }
+            startPuzzle() {
+                this.showDialog('Шкатулка', 'Наша любимая песня...', [
+                    { label: '[Звезда -> Кассета -> Сердце]', action: () => {
+                        this.showDialog('Кука', 'Писюлики Сисюлики, это же "Он чужой"! Наша песня.', [
+                            { label: 'Получить осколок 3', action: () => this.completeLevel('Level4') }
+                        ]);
+                    }},
+                    { label: 'Что-то непонятное', action: () => {
+                        this.showDialog('Кука', 'Сколько? Нет, тут другой пароль...', [
+                            { label: 'Попробовать снова', action: () => { this.dialogActive = false; } }
+                        ]);
+                    }}
+                ]);
+            }
+        }
+
+        class Level4 extends BaseLevel {
+            constructor() { super('Level4', { name: '4. Arc de Triomphe', bgColor: 0x3d3532, decor: 'Где-то рядом Nation...' }); }
+            startPuzzle() {
+                this.showDialog('Загадка Арки', 'Две половинки. Кому достанутся куриные котлетки и кинза?', [
+                    { label: 'Конечно же мне (Куке)!', action: () => {
+                        this.showDialog('Кука', 'А Котику достанутся десерты. Идеальный баланс.', [
+                            { label: 'Получить осколок 4', action: () => this.completeLevel('Level5') }
+                        ]);
+                    }},
+                    { label: 'Ники!', action: () => {
+                        this.showDialog('Кука', 'Эй, котлетки мои!', [
+                            { label: 'Попробовать снова', action: () => { this.dialogActive = false; } }
+                        ]);
+                    }}
+                ]);
+            }
+        }
+
+        class Level5 extends BaseLevel {
+            constructor() { super('Level5', { name: '5. Tour Eiffel', bgColor: 0x0a1128, decor: 'Огни башни мерцают...', hasNiki: true }); }
+            startPuzzle() {
+                this.showDialog('Ники', 'Привет, Пимпочка! Последний вопрос. Кто мы?', [
+                    { label: 'Просто люди', action: () => {
+                        this.showDialog('Ники', 'Сколько? Подумай еще, Котик.', [
+                            { label: 'Назад', action: () => { this.dialogActive = false; } }
+                        ]);
+                    }},
+                    { label: 'Писюлики Сисюлики!', action: () => {
+                        this.showDialog('Ники', 'Правильно! Ты собрала всю звезду.', [
+                            { label: 'Обнять', action: () => {
+                                this.showDialog('Кука', 'Для тебя, Котик.', [
+                                    { label: 'Далее', action: () => {
+                                        this.showDialog('Ники', 'Я люблю тебя, бусинка.', [
+                                            { label: '❤️ Конец игры ❤️', action: () => {
+                                                // Сброс сохранения после прохождения
+                                                saveProgress('Level1', 0);
+                                                // Красивый финальный экран
+                                                this.add.rectangle(400, 300, 800, 600, 0x000000);
+                                                this.add.text(400, 300, 'Я люблю тебя, бусинка.', { fontSize: '32px', fill: '#ff4444', fontStyle: 'bold' }).setOrigin(0.5);
+                                            }}
+                                        ]);
+                                    }}
+                                ]);
+                            }}
+                        ]);
+                    }}
+                ]);
+            }
+        }
+
+        // Добавляем сцены в игру
+        config.scene = [BootScene, Level1, Level2, Level3, Level4, Level5];
+        const game = new Phaser.Game(config);
+    </script>
+</body>
+</html>
